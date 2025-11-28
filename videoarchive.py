@@ -1,0 +1,520 @@
+import streamlit as st
+import yt_dlp
+import boto3
+from botocore.config import Config
+import urllib.parse
+import os
+import glob
+import shutil
+import json
+from datetime import datetime
+from botocore.exceptions import NoCredentialsError
+from dotenv import load_dotenv
+
+
+# Exception used to abort an in-progress download when the user requests stop
+class DownloadCancelled(Exception):
+    pass
+
+# Load local .env if present (don't commit .env to VCS).
+# We try `.env` first, then fall back to `.env.example` if env vars are not set there.
+load_dotenv(dotenv_path=".env", override=False)
+# Load example only as a fallback (do not override real .env)
+load_dotenv(dotenv_path=".env.example", override=False)
+
+# --- CONFIGURATION & CONSTANTS ---
+# Sensitive values should be provided via environment variables.
+# Example env names: DO_ACCESS_KEY, DO_SECRET_KEY, DO_REGION, DO_BUCKET, DO_ENDPOINT
+DEFAULT_ACCESS_KEY = os.environ.get('DO_ACCESS_KEY', '')
+DEFAULT_SECRET_KEY = os.environ.get('DO_SECRET_KEY', '')
+DEFAULT_REGION = os.environ.get('DO_REGION', 'blr1')
+DEFAULT_BUCKET = os.environ.get('DO_BUCKET', 'dev.hiffi')
+DEFAULT_ENDPOINT = os.environ.get('DO_ENDPOINT', 'https://blr1.digitaloceanspaces.com')
+
+st.set_page_config(page_title="YouTube to DigitalOcean Archiver", layout="wide")
+
+st.title("📺 YouTube Channel Archiver")
+st.markdown("Download videos from a channel and upload them to DigitalOcean Spaces, organized by folders.")
+
+# --- SIDEBAR: CREDENTIALS ---
+with st.sidebar:
+    st.header("DigitalOcean Configuration")
+    
+    # By default the fields are pre-filled from environment variables if present.
+    do_access_key = st.text_input("Access Key ID", value=DEFAULT_ACCESS_KEY, type="password")
+    do_secret_key = st.text_input("Secret Access Key", value=DEFAULT_SECRET_KEY, type="password")
+    do_region = st.text_input("Region", value=DEFAULT_REGION)
+    do_bucket = st.text_input("Bucket Name", value=DEFAULT_BUCKET)
+    do_endpoint = st.text_input("Endpoint URL", value=DEFAULT_ENDPOINT)
+    
+    st.info("Credentials pre-filled based on your request.")
+
+# --- MAIN INTERFACE ---
+channel_url = st.text_input("YouTube Channel URL", placeholder="https://www.youtube.com/@foetimez74716")
+
+# Range selection (1-based). Leave end as 0 or blank to mean 'to end'.
+col1, col2, col3 = st.columns([1,1,1])
+with col1:
+    start_index = st.number_input("Start at (1-based)", min_value=1, value=1, step=1)
+with col2:
+    end_index = st.number_input("End at (1-based, 0 = all)", min_value=0, value=0, step=1)
+with col3:
+    destination = st.radio("Destination", options=["DigitalOcean", "Local"], index=0)
+
+# Cancellation flag for stopping long-running processing
+if 'stop_processing' not in st.session_state:
+    st.session_state['stop_processing'] = False
+
+# Stop button (user can click to request a graceful stop between videos)
+if st.button("Stop Processing"):
+    st.session_state['stop_processing'] = True
+    st.warning("Stop requested — the current operation will stop after the current video finishes or at the next check point.")
+
+# Single video URL quick-run
+st.markdown("---")
+single_video_url = st.text_input("Single YouTube Video URL (optional)", placeholder="https://www.youtube.com/watch?v=... or youtu.be/...")
+
+# --- HELPER FUNCTIONS ---
+
+def get_s3_client(access_key, secret_key, region, endpoint):
+    """Initialize Boto3 client for DigitalOcean Spaces"""
+    session = boto3.session.Session()
+    # Use signature v4 and path-style addressing which is more compatible
+    # with DigitalOcean Spaces (especially when bucket names contain dots).
+    cfg = Config(signature_version='s3v4', s3={'addressing_style': 'path'})
+    return session.client('s3',
+                          region_name=region,
+                          endpoint_url=endpoint,
+                          aws_access_key_id=access_key,
+                          aws_secret_access_key=secret_key,
+                          config=cfg)
+
+def upload_file_to_space(client, bucket, local_path, s3_path):
+    """Uploads a file to DO Spaces"""
+    try:
+        # Percent-encode the key to avoid problematic characters in the request URL
+        safe_key = urllib.parse.quote(s3_path, safe='/')
+        # boto3's upload_file expects the raw key; using the quoted key works around
+        # issues that sometimes occur when keys contain spaces or special characters.
+        client.upload_file(local_path, bucket, safe_key)
+        return True
+    except FileNotFoundError:
+        st.error(f"The file was not found: {local_path}")
+        return False
+    except NoCredentialsError:
+        st.error("Credentials not available")
+        return False
+    except Exception as e:
+        # Show more detail to help debugging (error type and message)
+        st.error(f"Upload failed ({type(e).__name__}): {str(e)}")
+        return False
+
+def clean_filename(title):
+    """Matches yt-dlp's restrict-filenames logic roughly for folder names"""
+    keep_characters = (' ', '.', '_')
+    return "".join(c for c in title if c.isalnum() or c in keep_characters).rstrip()
+
+# --- MAIN LOGIC ---
+
+if st.button("Start Archiving"):
+    if not channel_url:
+        st.error("Please enter a YouTube Channel URL.")
+    else:
+        st.write("---")
+        status_text = st.empty()
+        progress_bar = st.progress(0)
+        
+        # Reset any previous stop request when starting
+        st.session_state['stop_processing'] = False
+
+        # 1. Initialize S3 Client
+        try:
+            s3 = get_s3_client(do_access_key, do_secret_key, do_region, do_endpoint)
+            # Attempt a lightweight connectivity check. Some credential sets
+            # are intentionally scoped to a single bucket and do not permit
+            # ListBuckets; treat AccessDenied for listing as a non-fatal warning
+            # and allow the workflow to continue (upload errors will be handled
+            # per-file).
+            try:
+                s3.list_buckets()
+                st.success("✅ Connected to DigitalOcean Spaces")
+            except Exception as sub_e:
+                msg = str(sub_e)
+                if 'AccessDenied' in msg or '403' in msg:
+                    st.warning("⚠️ Connected to DigitalOcean (credentials accepted) but listing buckets is denied by policy. Proceeding — uploads may still succeed if the key has access to the target bucket.")
+                else:
+                    st.error(f"❌ Could not connect to DigitalOcean: {sub_e}")
+                    st.stop()
+        except Exception as e:
+            st.error(f"❌ Could not create S3 client: {e}")
+            st.stop()
+
+    # 2. Fetch Video List (Flat Playlist)
+        status_text.text("Fetching channel metadata (this might take a moment)...")
+        
+        ydl_opts_meta = {
+            'extract_flat': True,
+            'quiet': True,
+            'ignoreerrors': True,
+        }
+
+        video_list = []
+        channel_name_slug = "unknown_channel"
+
+        with yt_dlp.YoutubeDL(ydl_opts_meta) as ydl:
+            try:
+                info = ydl.extract_info(channel_url, download=False)
+                
+                # Try to get channel name
+                if 'uploader' in info:
+                    channel_name_slug = clean_filename(info['uploader'])
+                elif 'title' in info:
+                    channel_name_slug = clean_filename(info['title'])
+                
+                # Handle cases where URL is a playlist vs a channel
+                if 'entries' in info:
+                    video_list = list(info['entries'])
+                else:
+                    video_list = [info] # Single video case
+                    
+                st.info(f"Found {len(video_list)} videos in channel: **{channel_name_slug}**")
+                
+            except Exception as e:
+                st.error(f"Error fetching channel info: {e}")
+                st.stop()
+
+        # 3. Process Videos Sequentially
+        # Apply user-provided range (1-based indices)
+        total_videos = len(video_list)
+        # convert to 0-based slice
+        s_idx = max(0, int(start_index) - 1)
+        if end_index and int(end_index) > 0:
+            e_idx = min(total_videos, int(end_index))
+        else:
+            e_idx = total_videos
+
+        # Clamp
+        s_idx = min(s_idx, total_videos - 1) if total_videos > 0 else 0
+        if s_idx >= e_idx:
+            st.error("Invalid range: start must be before end and within the number of videos.")
+            st.stop()
+
+        # Slice the video list to process
+        video_list = video_list[s_idx:e_idx]
+        total_videos = len(video_list)
+        
+        # specific temp folder for this session
+        temp_base_dir = "temp_downloads"
+        if os.path.exists(temp_base_dir):
+            shutil.rmtree(temp_base_dir)
+        os.makedirs(temp_base_dir, exist_ok=True)
+
+        for i, entry in enumerate(video_list):
+            if not entry: continue # Skip empty entries
+
+            # Check for a user-requested stop before starting this video
+            if st.session_state.get('stop_processing'):
+                status_text.warning("⏹️ Processing stopped by user.")
+                break
+            
+            video_id = entry.get('id')
+            # Entry from extract_flat may not include full metadata; fetch details for title/description
+            video_url = entry.get('url') or f"https://www.youtube.com/watch?v={video_id}"
+
+            # Fetch full metadata for each video to ensure we have description/title
+            try:
+                with yt_dlp.YoutubeDL({'quiet': True, 'ignoreerrors': True}) as meta_dl:
+                    full_info = meta_dl.extract_info(video_url, download=False)
+            except Exception:
+                full_info = entry or {}
+
+            video_title = full_info.get('title') or entry.get('title') or f"video_{video_id}"
+            video_description = full_info.get('description', '')
+            clean_title = clean_filename(video_title)
+            
+            current_progress = (i / total_videos)
+            progress_bar.progress(current_progress)
+            status_text.markdown(f"**Processing {i+1}/{total_videos}:** `{video_title}`")
+
+            # A. Download Phase
+            # Options matched to user request:
+            # - Write thumbnail (jpg)
+            # - Write subs (en, auto)
+            # - Embed subs
+            # - Restrict filenames
+            
+            # Ensure we produce an MP4, thumbnail jpg, and subtitles (srt). Use merge_output_format to force mp4
+            ydl_opts_download = {
+                'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
+                'merge_output_format': 'mp4',
+                'outtmpl': f'{temp_base_dir}/{clean_title}/%(title)s.%(ext)s', # Save in a subfolder named after title
+                'writethumbnail': True,
+                # Request English subtitle files only and prefer srt for readability
+                'writesubtitles': True,
+                'writeautomaticsub': True,
+                'subtitleslangs': ['en'],
+                'subtitlesformat': 'srt',
+                'restrictfilenames': True,
+                'quiet': True,
+                'no_warnings': True,
+                'ignoreerrors': True,
+                'postprocessors': [
+                    {
+                        'key': 'FFmpegThumbnailsConvertor',
+                        'format': 'jpg',
+                    },
+                ],
+            }
+
+            # progress hook: called repeatedly during download; can raise DownloadCancelled to abort
+            def progress_hook(d):
+                # d is a dict with keys like 'status' and 'filename'
+                if d.get('status') == 'downloading':
+                    if st.session_state.get('stop_processing'):
+                        # raise an exception to abort the download
+                        raise DownloadCancelled()
+
+            ydl_opts_download['progress_hooks'] = [progress_hook]
+
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts_download) as ydl:
+                    ydl.download([video_url])
+                
+                # B. Upload or Save Locally
+                # Locate downloaded files in the specific temp subfolder
+                found_dirs = glob.glob(os.path.join(temp_base_dir, "*"))
+
+                if not found_dirs:
+                    st.warning(f"Skipping {video_title}: Download failed or no files found.")
+                    continue
+
+                # Build a list of files found for metadata
+                uploaded_entries = []
+
+                # Detect subtitle/transcript files (srt/vtt). We'll note presence in metadata.
+                found_subtitles = []
+
+                # Destination base for local saves
+                local_archive_base = os.path.join('archives', channel_name_slug)
+
+                for root, dirs, files in os.walk(temp_base_dir):
+                    for file in files:
+                        local_file_path = os.path.join(root, file)
+                        rel_path = os.path.relpath(local_file_path, temp_base_dir)
+                        s3_key = f"{channel_name_slug}/{rel_path}"
+
+                        # record subtitles if present
+                        if file.lower().endswith(('.srt', '.vtt')):
+                            found_subtitles.append(rel_path)
+
+                        if destination == 'DigitalOcean':
+                            st.write(f"&nbsp;&nbsp;&nbsp;&nbsp;⬆️ Uploading: `{file}`")
+                            ok = upload_file_to_space(s3, do_bucket, local_file_path, s3_key)
+                            uploaded_entries.append({'name': file, 's3_key': s3_key, 'uploaded': ok})
+                        else:
+                            # Local: copy to archives/<channel>/<rel_path>
+                            dest_path = os.path.join(local_archive_base, rel_path)
+                            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+                            shutil.copy2(local_file_path, dest_path)
+                            uploaded_entries.append({'name': file, 'local_path': dest_path, 'uploaded': True})
+
+                # Write JSON metadata for this video into the archive (and upload if requested)
+                metadata = {
+                    'url': video_url,
+                    'id': video_id,
+                    'title': video_title,
+                    'description': video_description,
+                    'downloaded_at': datetime.utcnow().isoformat() + 'Z',
+                    'files': uploaded_entries,
+                    'transcripts': found_subtitles,
+                    'destination': destination,
+                }
+
+                # Save JSON locally first inside the archive or temp folder
+                metadata_filename = f"{clean_title}_metadata.json"
+                # If local, put metadata next to files in archive; otherwise save temporarily then upload
+                if destination == 'Local':
+                    metadata_path = os.path.join(local_archive_base, clean_title, metadata_filename)
+                    os.makedirs(os.path.dirname(metadata_path), exist_ok=True)
+                    with open(metadata_path, 'w', encoding='utf-8') as jf:
+                        json.dump(metadata, jf, ensure_ascii=False, indent=2)
+                else:
+                    # Save in temp then upload to S3
+                    metadata_path = os.path.join(temp_base_dir, clean_title, metadata_filename)
+                    with open(metadata_path, 'w', encoding='utf-8') as jf:
+                        json.dump(metadata, jf, ensure_ascii=False, indent=2)
+                    # upload metadata file
+                    upload_file_to_space(s3, do_bucket, metadata_path, f"{channel_name_slug}/{clean_title}/{metadata_filename}")
+
+            except DownloadCancelled:
+                status_text.warning(f"⏹️ Download cancelled by user for: {video_title}")
+                # Cleanup temp for this video and break the loop
+                if os.path.exists(temp_base_dir):
+                    shutil.rmtree(temp_base_dir)
+                break
+            except Exception as e:
+                st.error(f"Error processing {video_title}: {e}")
+
+            # C. Cleanup Phase
+            # Delete the temp contents for this video to save space
+            shutil.rmtree(temp_base_dir)
+            # Recreate for next loop
+            os.makedirs(temp_base_dir, exist_ok=True)
+        
+        progress_bar.progress(1.0)
+        status_text.success("🎉 All operations complete! Check your DigitalOcean Space.")
+        
+        # Final Cleanup
+        if os.path.exists(temp_base_dir):
+            shutil.rmtree(temp_base_dir)
+
+# --- Single video flow ---
+def process_and_upload_single(video_url, s3, bucket, channel_name_slug="single_video", destination="DigitalOcean"):
+    """Download a single video URL and upload all generated files to the provided S3 client/bucket.
+
+    Returns (success: bool, message: str)
+    """
+    temp_base_dir = "temp_downloads_single"
+    if os.path.exists(temp_base_dir):
+        shutil.rmtree(temp_base_dir)
+    os.makedirs(temp_base_dir, exist_ok=True)
+
+    # Get metadata first to determine title
+    ydl_opts_meta = {
+        'quiet': True,
+        'ignoreerrors': True,
+    }
+
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts_meta) as ydl:
+            info = ydl.extract_info(video_url, download=False)
+            video_title = info.get('title', 'video') if info else 'video'
+    except Exception as e:
+        video_title = 'video'
+
+    clean_title = clean_filename(video_title)
+
+    ydl_opts_download = {
+        'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
+        'merge_output_format': 'mp4',
+        'outtmpl': f'{temp_base_dir}/{clean_title}/%(title)s.%(ext)s',
+        'writethumbnail': True,
+        'writesubtitles': True,
+        'writeautomaticsub': True,
+        'subtitleslangs': ['en'],
+        'subtitlesformat': 'srt',
+        'restrictfilenames': True,
+        'quiet': True,
+        'no_warnings': True,
+        'ignoreerrors': True,
+        'postprocessors': [
+            {
+                'key': 'FFmpegThumbnailsConvertor',
+                'format': 'jpg',
+            },
+        ],
+    }
+    # progress hook for single-video path as well
+    def progress_hook_single(d):
+        if d.get('status') == 'downloading' and st.session_state.get('stop_processing'):
+            raise DownloadCancelled()
+    ydl_opts_download['progress_hooks'] = [progress_hook_single]
+
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts_download) as ydl:
+            ydl.download([video_url])
+    except Exception as e:
+        return False, f"Download failed: {e}"
+
+    # Upload or save locally files found under temp_base_dir
+    any_uploaded = False
+    uploaded_entries = []
+    local_archive_base = os.path.join('archives', channel_name_slug)
+    for root, dirs, files in os.walk(temp_base_dir):
+        for file in files:
+            local_file_path = os.path.join(root, file)
+            rel_path = os.path.relpath(local_file_path, temp_base_dir)
+            s3_key = f"{channel_name_slug}/{rel_path}"
+            try:
+                if destination == 'DigitalOcean':
+                    s3.upload_file(local_file_path, bucket, s3_key)
+                    uploaded_entries.append({'name': file, 's3_key': s3_key, 'uploaded': True})
+                else:
+                    dest_path = os.path.join(local_archive_base, rel_path)
+                    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+                    shutil.copy2(local_file_path, dest_path)
+                    uploaded_entries.append({'name': file, 'local_path': dest_path, 'uploaded': True})
+                any_uploaded = True
+            except Exception as e:
+                return False, f"Upload/Save failed for {file}: {e}"
+
+    # Cleanup
+    try:
+        shutil.rmtree(temp_base_dir)
+    except Exception:
+        pass
+
+    # Write metadata JSON alongside files (local) or upload it (digitalocean)
+    metadata = {
+        'url': video_url,
+        'id': None,
+        'title': video_title,
+        'description': '',
+        'downloaded_at': datetime.utcnow().isoformat() + 'Z',
+        'files': uploaded_entries,
+        'destination': destination,
+    }
+    metadata_filename = f"{clean_title}_metadata.json"
+    if destination == 'Local':
+        metadata_path = os.path.join(local_archive_base, clean_title, metadata_filename)
+        os.makedirs(os.path.dirname(metadata_path), exist_ok=True)
+        with open(metadata_path, 'w', encoding='utf-8') as jf:
+            json.dump(metadata, jf, ensure_ascii=False, indent=2)
+    else:
+        metadata_path = os.path.join(temp_base_dir, clean_title, metadata_filename)
+        with open(metadata_path, 'w', encoding='utf-8') as jf:
+            json.dump(metadata, jf, ensure_ascii=False, indent=2)
+        try:
+            s3.upload_file(metadata_path, bucket, f"{channel_name_slug}/{clean_title}/{metadata_filename}")
+        except Exception:
+            pass
+
+    if any_uploaded:
+        return True, "Upload/Save completed"
+    else:
+        return False, "No files uploaded/saved (download may have failed)"
+
+
+if single_video_url and st.button("Download & Upload Video"):
+    if not single_video_url.strip():
+        st.error("Please enter a video URL.")
+    else:
+        # validate credentials
+        if not do_access_key or not do_secret_key or not do_bucket:
+            st.error("DigitalOcean credentials or bucket missing. Please set env vars or fill the sidebar.")
+        else:
+            with st.spinner("Connecting to DigitalOcean Spaces..."):
+                try:
+                    s3 = get_s3_client(do_access_key, do_secret_key, do_region, do_endpoint)
+                    try:
+                        s3.list_buckets()
+                    except Exception as sub_e:
+                        msg = str(sub_e)
+                        if 'AccessDenied' in msg or '403' in msg:
+                            st.warning("⚠️ Listing buckets is denied by policy; proceeding. Uploads may still succeed if the key has access to the target bucket.")
+                        else:
+                            st.error(f"Could not connect to DigitalOcean: {sub_e}")
+                            st.stop()
+                except Exception as e:
+                    st.error(f"Could not create S3 client: {e}")
+                    st.stop()
+
+            status = st.empty()
+            progress = st.progress(0.0)
+            status.text("Starting download...")
+            success, msg = process_and_upload_single(single_video_url, s3, do_bucket, channel_name_slug="single_videos", destination=destination)
+            progress.progress(1.0)
+            if success:
+                status.success("✅ " + msg)
+            else:
+                status.error("❌ " + msg)
