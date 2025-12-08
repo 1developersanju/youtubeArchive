@@ -48,18 +48,24 @@ with st.sidebar:
     do_endpoint = st.text_input("Endpoint URL", value=DEFAULT_ENDPOINT)
     
     st.info("Credentials pre-filled based on your request.")
+    
+    st.markdown("---")
+    st.header("YouTube Configuration")
+    cookies_file = st.text_input("Cookies File Path (optional)", value=os.environ.get('YT_COOKIES_FILE', ''), help="Path to cookies.txt file to avoid bot detection. See yt-dlp docs for how to export cookies.")
+    use_cookies_browser = st.checkbox("Use cookies from browser", value=False, help="Extract cookies from your default browser (Chrome/Firefox)")
 
 # --- MAIN INTERFACE ---
 channel_url = st.text_input("YouTube Channel URL", placeholder="https://www.youtube.com/@foetimez74716")
 
 # Range selection (1-based). Leave end as 0 or blank to mean 'to end'.
-col1, col2, col3 = st.columns([1,1,1])
+col1, col2 = st.columns([1,1])
 with col1:
     start_index = st.number_input("Start at (1-based)", min_value=1, value=1, step=1)
 with col2:
     end_index = st.number_input("End at (1-based, 0 = all)", min_value=0, value=0, step=1)
-with col3:
-    destination = st.radio("Destination", options=["DigitalOcean", "Local"], index=0)
+
+# Always use DigitalOcean as destination
+destination = "DigitalOcean"
 
 # Cancellation flag for stopping long-running processing
 if 'stop_processing' not in st.session_state:
@@ -119,6 +125,10 @@ def clean_filename(title):
 if st.button("Start Archiving"):
     if not channel_url:
         st.error("Please enter a YouTube Channel URL.")
+    elif not cookies_file and not use_cookies_browser:
+        st.warning("⚠️ **No cookies configured!** YouTube will likely block downloads due to bot detection.")
+        st.info("💡 **To fix this:**\n1. Export cookies from your browser (see COOKIES_GUIDE.md)\n2. Upload cookies.txt to the server\n3. Enter the path in the sidebar under 'YouTube Configuration'\n4. Or check 'Use cookies from browser' if Chrome is available on the server")
+        st.stop()
     else:
         st.write("---")
         status_text = st.empty()
@@ -157,6 +167,12 @@ if st.button("Start Archiving"):
             'quiet': True,
             'ignoreerrors': True,
         }
+        
+        # Add cookies to metadata extraction if provided
+        if cookies_file and os.path.exists(cookies_file):
+            ydl_opts_meta['cookiefile'] = cookies_file
+        elif use_cookies_browser:
+            ydl_opts_meta['cookiesfrombrowser'] = ('chrome',)
 
         video_list = []
         channel_name_slug = "unknown_channel"
@@ -223,10 +239,24 @@ if st.button("Start Archiving"):
 
             # Fetch full metadata for each video to ensure we have description/title
             try:
-                with yt_dlp.YoutubeDL({'quiet': True, 'ignoreerrors': True}) as meta_dl:
+                meta_opts = {'quiet': True, 'ignoreerrors': True}
+                # Add cookies to metadata extraction if provided
+                if cookies_file and os.path.exists(cookies_file):
+                    meta_opts['cookiefile'] = cookies_file
+                elif use_cookies_browser:
+                    meta_opts['cookiesfrombrowser'] = ('chrome',)
+                
+                with yt_dlp.YoutubeDL(meta_opts) as meta_dl:
                     full_info = meta_dl.extract_info(video_url, download=False)
+                    # extract_info can return None, so ensure we have a dict
+                    if full_info is None:
+                        full_info = {}
             except Exception:
-                full_info = entry or {}
+                full_info = {}
+
+            # Ensure full_info is a dict before using .get()
+            if not isinstance(full_info, dict):
+                full_info = entry if isinstance(entry, dict) else {}
 
             video_title = full_info.get('title') or entry.get('title') or f"video_{video_id}"
             video_description = full_info.get('description', '')
@@ -235,6 +265,7 @@ if st.button("Start Archiving"):
             current_progress = (i / total_videos)
             progress_bar.progress(current_progress)
             status_text.markdown(f"**Processing {i+1}/{total_videos}:** `{video_title}`")
+            st.info("📥 Downloading video and thumbnail (subtitles are optional and won't block download if unavailable)")
 
             # A. Download Phase
             # Options matched to user request:
@@ -243,28 +274,44 @@ if st.button("Start Archiving"):
             # - Embed subs
             # - Restrict filenames
             
-            # Ensure we produce an MP4, thumbnail jpg, and subtitles (srt). Use merge_output_format to force mp4
+            # Ensure we produce an MP4, thumbnail jpg, and subtitles (srt) if available. Use merge_output_format to force mp4
             ydl_opts_download = {
-                'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
+                'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best',
                 'merge_output_format': 'mp4',
                 'outtmpl': f'{temp_base_dir}/{clean_title}/%(title)s.%(ext)s', # Save in a subfolder named after title
                 'writethumbnail': True,
-                # Request English subtitle files only and prefer srt for readability
+                # Request English subtitle files only and prefer srt for readability (optional - won't fail if not available)
                 'writesubtitles': True,
                 'writeautomaticsub': True,
                 'subtitleslangs': ['en'],
                 'subtitlesformat': 'srt',
+                'skip_download': False,  # Ensure video is always downloaded
                 'restrictfilenames': True,
-                'quiet': True,
-                'no_warnings': True,
-                'ignoreerrors': True,
-                'postprocessors': [
+                # Show errors so we can debug, but ignore subtitle errors
+                'quiet': False,
+                'no_warnings': False,
+                'ignoreerrors': True,  # Set to True so subtitle failures don't block video download
+            }
+            
+            # Add cookie support to avoid bot detection
+            if cookies_file and os.path.exists(cookies_file):
+                ydl_opts_download['cookiefile'] = cookies_file
+                st.info(f"🍪 Using cookies from: {cookies_file}")
+            elif use_cookies_browser:
+                # Try to extract cookies from browser
+                ydl_opts_download['cookiesfrombrowser'] = ('chrome',)  # Default to chrome
+                st.info("🍪 Using cookies from browser")
+            
+            # Add postprocessors only if FFmpeg is available
+            if shutil.which('ffmpeg'):
+                ydl_opts_download['postprocessors'] = [
                     {
                         'key': 'FFmpegThumbnailsConvertor',
                         'format': 'jpg',
                     },
-                ],
-            }
+                ]
+            else:
+                st.warning("⚠️ FFmpeg not found. Thumbnail conversion may fail.")
 
             # progress hook: called repeatedly during download; can raise DownloadCancelled to abort
             def progress_hook(d):
@@ -285,8 +332,38 @@ if st.button("Start Archiving"):
                 found_dirs = glob.glob(os.path.join(temp_base_dir, "*"))
 
                 if not found_dirs:
-                    st.warning(f"Skipping {video_title}: Download failed or no files found.")
-                    continue
+                    # Check if there are any files at all (maybe in subdirectories)
+                    all_files = []
+                    video_files = []
+                    thumbnail_files = []
+                    if os.path.exists(temp_base_dir):
+                        for root, dirs, files in os.walk(temp_base_dir):
+                            for file in files:
+                                all_files.append(file)
+                                # Check for video files (mp4, webm, etc.)
+                                if file.lower().endswith(('.mp4', '.webm', '.mkv', '.avi', '.mov')):
+                                    video_files.append(file)
+                                # Check for thumbnail files (jpg, png, webp)
+                                if file.lower().endswith(('.jpg', '.jpeg', '.png', '.webp')):
+                                    thumbnail_files.append(file)
+                    
+                    # If we have at least video or thumbnail, proceed (subtitles are optional)
+                    if not video_files and not thumbnail_files:
+                        error_msg = f"⚠️ Skipping {video_title}: No video or thumbnail files found."
+                        st.warning(error_msg)
+                        # Check if this might be a bot detection issue
+                        if not cookies_file and not use_cookies_browser:
+                            st.info("💡 Tip: YouTube may be blocking downloads. Add cookies in the sidebar to avoid bot detection.")
+                        continue
+                    else:
+                        # We have at least video or thumbnail, continue with upload
+                        found_dirs = [d for d in os.listdir(temp_base_dir) if os.path.isdir(os.path.join(temp_base_dir, d))]
+                        if not found_dirs and all_files:
+                            # Files exist but not in expected structure, create a dir and continue
+                            os.makedirs(os.path.join(temp_base_dir, clean_title), exist_ok=True)
+                            found_dirs = [os.path.join(temp_base_dir, clean_title)]
+                        if not found_dirs:
+                            continue
 
                 # Build a list of files found for metadata
                 uploaded_entries = []
@@ -294,29 +371,20 @@ if st.button("Start Archiving"):
                 # Detect subtitle/transcript files (srt/vtt). We'll note presence in metadata.
                 found_subtitles = []
 
-                # Destination base for local saves
-                local_archive_base = os.path.join('archives', channel_name_slug)
-
                 for root, dirs, files in os.walk(temp_base_dir):
                     for file in files:
                         local_file_path = os.path.join(root, file)
                         rel_path = os.path.relpath(local_file_path, temp_base_dir)
-                        s3_key = f"{channel_name_slug}/{rel_path}"
+                        s3_key = f"yt_vid/{channel_name_slug}/{rel_path}"
 
                         # record subtitles if present
                         if file.lower().endswith(('.srt', '.vtt')):
                             found_subtitles.append(rel_path)
 
-                        if destination == 'DigitalOcean':
-                            st.write(f"&nbsp;&nbsp;&nbsp;&nbsp;⬆️ Uploading: `{file}`")
-                            ok = upload_file_to_space(s3, do_bucket, local_file_path, s3_key)
-                            uploaded_entries.append({'name': file, 's3_key': s3_key, 'uploaded': ok})
-                        else:
-                            # Local: copy to archives/<channel>/<rel_path>
-                            dest_path = os.path.join(local_archive_base, rel_path)
-                            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-                            shutil.copy2(local_file_path, dest_path)
-                            uploaded_entries.append({'name': file, 'local_path': dest_path, 'uploaded': True})
+                        # Always upload to DigitalOcean
+                        st.write(f"&nbsp;&nbsp;&nbsp;&nbsp;⬆️ Uploading: `{file}`")
+                        ok = upload_file_to_space(s3, do_bucket, local_file_path, s3_key)
+                        uploaded_entries.append({'name': file, 's3_key': s3_key, 'uploaded': ok})
 
                 # Write JSON metadata for this video into the archive (and upload if requested)
                 metadata = {
@@ -324,27 +392,22 @@ if st.button("Start Archiving"):
                     'id': video_id,
                     'title': video_title,
                     'description': video_description,
+                    'channel_name': channel_name_slug,
                     'downloaded_at': datetime.utcnow().isoformat() + 'Z',
                     'files': uploaded_entries,
                     'transcripts': found_subtitles,
                     'destination': destination,
                 }
 
-                # Save JSON locally first inside the archive or temp folder
+                # Save JSON metadata temporarily then upload to DigitalOcean
                 metadata_filename = f"{clean_title}_metadata.json"
-                # If local, put metadata next to files in archive; otherwise save temporarily then upload
-                if destination == 'Local':
-                    metadata_path = os.path.join(local_archive_base, clean_title, metadata_filename)
-                    os.makedirs(os.path.dirname(metadata_path), exist_ok=True)
-                    with open(metadata_path, 'w', encoding='utf-8') as jf:
-                        json.dump(metadata, jf, ensure_ascii=False, indent=2)
-                else:
-                    # Save in temp then upload to S3
-                    metadata_path = os.path.join(temp_base_dir, clean_title, metadata_filename)
-                    with open(metadata_path, 'w', encoding='utf-8') as jf:
-                        json.dump(metadata, jf, ensure_ascii=False, indent=2)
-                    # upload metadata file
-                    upload_file_to_space(s3, do_bucket, metadata_path, f"{channel_name_slug}/{clean_title}/{metadata_filename}")
+                metadata_path = os.path.join(temp_base_dir, clean_title, metadata_filename)
+                with open(metadata_path, 'w', encoding='utf-8') as jf:
+                    json.dump(metadata, jf, ensure_ascii=False, indent=2)
+                # upload metadata file to video folder
+                upload_file_to_space(s3, do_bucket, metadata_path, f"yt_vid/{channel_name_slug}/{clean_title}/{metadata_filename}")
+                # Also upload metadata file to common yt_jsons directory (directly, no subfolder)
+                upload_file_to_space(s3, do_bucket, metadata_path, f"yt_jsons/{metadata_filename}")
 
             except DownloadCancelled:
                 status_text.warning(f"⏹️ Download cancelled by user for: {video_title}")
@@ -353,7 +416,14 @@ if st.button("Start Archiving"):
                     shutil.rmtree(temp_base_dir)
                 break
             except Exception as e:
-                st.error(f"Error processing {video_title}: {e}")
+                download_error = str(e)
+                error_msg = f"❌ Error processing {video_title}: {download_error}"
+                st.error(error_msg)
+                # Check if it's a bot detection error
+                if 'bot' in download_error.lower() or 'sign in' in download_error.lower() or 'cookies' in download_error.lower():
+                    st.warning("🔒 YouTube bot detection triggered. Add cookies in the sidebar to fix this.")
+                # Continue to next video instead of stopping
+                continue
 
             # C. Cleanup Phase
             # Delete the temp contents for this video to save space
@@ -369,7 +439,7 @@ if st.button("Start Archiving"):
             shutil.rmtree(temp_base_dir)
 
 # --- Single video flow ---
-def process_and_upload_single(video_url, s3, bucket, channel_name_slug="single_video", destination="DigitalOcean"):
+def process_and_upload_single(video_url, s3, bucket, channel_name_slug="single_video", destination="DigitalOcean", cookies_file=None, use_cookies_browser=False):
     """Download a single video URL and upload all generated files to the provided S3 client/bucket.
 
     Returns (success: bool, message: str)
@@ -384,6 +454,12 @@ def process_and_upload_single(video_url, s3, bucket, channel_name_slug="single_v
         'quiet': True,
         'ignoreerrors': True,
     }
+    
+    # Add cookies to metadata extraction if provided
+    if cookies_file and os.path.exists(cookies_file):
+        ydl_opts_meta['cookiefile'] = cookies_file
+    elif use_cookies_browser:
+        ydl_opts_meta['cookiesfrombrowser'] = ('chrome',)
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts_meta) as ydl:
@@ -395,25 +471,36 @@ def process_and_upload_single(video_url, s3, bucket, channel_name_slug="single_v
     clean_title = clean_filename(video_title)
 
     ydl_opts_download = {
-        'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
+        'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best',
         'merge_output_format': 'mp4',
         'outtmpl': f'{temp_base_dir}/{clean_title}/%(title)s.%(ext)s',
         'writethumbnail': True,
+        # Subtitles are optional - download will continue even if subtitles are not available
         'writesubtitles': True,
         'writeautomaticsub': True,
         'subtitleslangs': ['en'],
         'subtitlesformat': 'srt',
+        'skip_download': False,  # Ensure video is always downloaded
         'restrictfilenames': True,
-        'quiet': True,
-        'no_warnings': True,
-        'ignoreerrors': True,
-        'postprocessors': [
+        'quiet': False,
+        'no_warnings': False,
+        'ignoreerrors': True,  # Set to True so subtitle failures don't block video download
+    }
+    
+    # Add cookie support
+    if cookies_file and os.path.exists(cookies_file):
+        ydl_opts_download['cookiefile'] = cookies_file
+    elif use_cookies_browser:
+        ydl_opts_download['cookiesfrombrowser'] = ('chrome',)
+    
+    # Add postprocessors only if FFmpeg is available
+    if shutil.which('ffmpeg'):
+        ydl_opts_download['postprocessors'] = [
             {
                 'key': 'FFmpegThumbnailsConvertor',
                 'format': 'jpg',
             },
-        ],
-    }
+        ]
     # progress hook for single-video path as well
     def progress_hook_single(d):
         if d.get('status') == 'downloading' and st.session_state.get('stop_processing'):
@@ -426,58 +513,53 @@ def process_and_upload_single(video_url, s3, bucket, channel_name_slug="single_v
     except Exception as e:
         return False, f"Download failed: {e}"
 
-    # Upload or save locally files found under temp_base_dir
+    # Upload files to DigitalOcean
     any_uploaded = False
     uploaded_entries = []
-    local_archive_base = os.path.join('archives', channel_name_slug)
     for root, dirs, files in os.walk(temp_base_dir):
         for file in files:
             local_file_path = os.path.join(root, file)
             rel_path = os.path.relpath(local_file_path, temp_base_dir)
-            s3_key = f"{channel_name_slug}/{rel_path}"
+            s3_key = f"yt_vid/{channel_name_slug}/{rel_path}"
             try:
-                if destination == 'DigitalOcean':
-                    s3.upload_file(local_file_path, bucket, s3_key)
-                    uploaded_entries.append({'name': file, 's3_key': s3_key, 'uploaded': True})
-                else:
-                    dest_path = os.path.join(local_archive_base, rel_path)
-                    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-                    shutil.copy2(local_file_path, dest_path)
-                    uploaded_entries.append({'name': file, 'local_path': dest_path, 'uploaded': True})
+                # Always upload to DigitalOcean
+                s3.upload_file(local_file_path, bucket, s3_key)
+                uploaded_entries.append({'name': file, 's3_key': s3_key, 'uploaded': True})
                 any_uploaded = True
             except Exception as e:
                 return False, f"Upload/Save failed for {file}: {e}"
+
+    # Write metadata JSON and upload it to DigitalOcean (before cleanup)
+    metadata = {
+        'url': video_url,
+        'id': None,
+        'title': video_title,
+        'description': '',
+        'channel_name': channel_name_slug,
+        'downloaded_at': datetime.utcnow().isoformat() + 'Z',
+        'files': uploaded_entries,
+        'destination': destination,
+    }
+    metadata_filename = f"{clean_title}_metadata.json"
+    # Ensure the directory exists for metadata
+    metadata_dir = os.path.join(temp_base_dir, clean_title)
+    os.makedirs(metadata_dir, exist_ok=True)
+    metadata_path = os.path.join(metadata_dir, metadata_filename)
+    with open(metadata_path, 'w', encoding='utf-8') as jf:
+        json.dump(metadata, jf, ensure_ascii=False, indent=2)
+    try:
+        # Upload metadata file to video folder
+        s3.upload_file(metadata_path, bucket, f"yt_vid/{channel_name_slug}/{clean_title}/{metadata_filename}")
+        # Also upload metadata file to common yt_jsons directory (directly, no subfolder)
+        s3.upload_file(metadata_path, bucket, f"yt_jsons/{metadata_filename}")
+    except Exception:
+        pass
 
     # Cleanup
     try:
         shutil.rmtree(temp_base_dir)
     except Exception:
         pass
-
-    # Write metadata JSON alongside files (local) or upload it (digitalocean)
-    metadata = {
-        'url': video_url,
-        'id': None,
-        'title': video_title,
-        'description': '',
-        'downloaded_at': datetime.utcnow().isoformat() + 'Z',
-        'files': uploaded_entries,
-        'destination': destination,
-    }
-    metadata_filename = f"{clean_title}_metadata.json"
-    if destination == 'Local':
-        metadata_path = os.path.join(local_archive_base, clean_title, metadata_filename)
-        os.makedirs(os.path.dirname(metadata_path), exist_ok=True)
-        with open(metadata_path, 'w', encoding='utf-8') as jf:
-            json.dump(metadata, jf, ensure_ascii=False, indent=2)
-    else:
-        metadata_path = os.path.join(temp_base_dir, clean_title, metadata_filename)
-        with open(metadata_path, 'w', encoding='utf-8') as jf:
-            json.dump(metadata, jf, ensure_ascii=False, indent=2)
-        try:
-            s3.upload_file(metadata_path, bucket, f"{channel_name_slug}/{clean_title}/{metadata_filename}")
-        except Exception:
-            pass
 
     if any_uploaded:
         return True, "Upload/Save completed"
@@ -512,7 +594,7 @@ if single_video_url and st.button("Download & Upload Video"):
             status = st.empty()
             progress = st.progress(0.0)
             status.text("Starting download...")
-            success, msg = process_and_upload_single(single_video_url, s3, do_bucket, channel_name_slug="single_videos", destination=destination)
+            success, msg = process_and_upload_single(single_video_url, s3, do_bucket, channel_name_slug="single_videos", destination=destination, cookies_file=cookies_file if cookies_file else None, use_cookies_browser=use_cookies_browser)
             progress.progress(1.0)
             if success:
                 status.success("✅ " + msg)
